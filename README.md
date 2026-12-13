@@ -20,7 +20,7 @@ The BS date code comes from Yogi Patro (`Bs.kt`).
 1. Install the APK (from the latest release, Yogi Store, or `adb install YogiTVLauncher.apk`).
 2. Press the remote's **HOME** button. If the TV asks which app to use, pick **Yogi TV Launcher** and choose **Always**.
 3. If it does not ask, open the launcher, then **⚙ → Make this the Home app** (on some TVs: Settings → Apps → Default apps → Home app).
-4. Some Google TV and Fire TV devices never let you change the home app. There, open Yogi TV Launcher from the apps list instead. Or, with adb from a computer (advanced, undo with `enable`):
+4. Some Google TV and Fire TV devices never let you change the home app. There, open Yogi TV Launcher from the apps list instead. Or try this from a computer with adb (Android 7 and newer; some TVs still ignore it):
 
 ```
 adb shell cmd package set-home-activity com.yogi.tvlauncher/.HomeActivity

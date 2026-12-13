@@ -96,7 +96,7 @@ object ArtCache {
         try {
             val res = pm.getResourcesForApplication(ai.applicationInfo)
             val id = ai.iconResource
-            if (id != 0) icon = res.getDrawableForDensity(id, DisplayMetrics.DENSITY_XXXHDPI, null)
+            if (id != 0) icon = res.getDrawableForDensity(id, DisplayMetrics.DENSITY_XXXHIGH, null)
         } catch (_: Exception) {}
         if (icon == null) icon = try { ai.loadIcon(pm) } catch (_: Exception) { null }
         val color = icon?.let { tint(it) } ?: colorFor(a.pkg)

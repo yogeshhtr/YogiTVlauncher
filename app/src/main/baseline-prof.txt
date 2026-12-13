@@ -1,0 +1,3 @@
+HSPLcom/yogi/tvlauncher/**->**(**)**
+Lcom/yogi/tvlauncher/**;
+HSPLkotlin/**->**(**)**

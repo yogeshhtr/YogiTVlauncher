@@ -13,7 +13,7 @@ android {
         targetSdk 34
         def run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger()
         versionCode run
-        versionName "1.${run}"
+        versionName "2.${run}"
     }
 
     // Same key for every build, so a new APK installs OVER the old one (keeps your record).

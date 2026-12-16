@@ -16,12 +16,18 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.StatFs
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -43,6 +49,8 @@ import java.util.concurrent.Executors
 class HomeActivity : Activity() {
 
     companion object {
+        const val ROW_INPUT = -1
+        const val ROW_RECENT = 0
         const val ROW_FAV = 1
         const val ROW_TV = 2
         const val ROW_OTHER = 3
@@ -64,6 +72,7 @@ class HomeActivity : Activity() {
         )
         val SIZES = listOf("Small", "Medium", "Large")
         val WIDTHS = intArrayOf(200, 240, 290)
+        val IDLE = intArrayOf(0, 2, 5, 10)
     }
 
     private val pool = Executors.newSingleThreadExecutor()
@@ -78,6 +87,8 @@ class HomeActivity : Activity() {
     private lateinit var npPart: TextView
     private lateinit var npDate: TextView
     private lateinit var net: TextView
+    private lateinit var enFree: TextView
+    private lateinit var npFest: TextView
 
     private var overlay: View? = null
     private var overlayMode = MODE_NONE
@@ -88,6 +99,14 @@ class HomeActivity : Activity() {
     private var firstBuild = true
     private var resumed = false
     private var ticking = false
+    private val ui = Handler(Looper.getMainLooper())
+    private var idle: LinearLayout? = null
+    private var swallow = false
+    private var builtRecent: List<String> = emptyList()
+    private var festBusy = false
+    private var startChecked = false
+    private val idleRun = Runnable { showIdle() }
+    private var startRun: Runnable? = null
 
     private val tickRx = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
@@ -147,16 +166,22 @@ class HomeActivity : Activity() {
         ticking = true
         updateClock()
         updateNet()
+        updateStorage()
+        if (Apps.list.isNotEmpty() && Store.list("recent") != builtRecent) buildRows()
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
         updateClock()
+        armIdle()
     }
 
     override fun onPause() {
         resumed = false
+        ui.removeCallbacks(idleRun)
+        cancelStart()
+        hideIdle()
         super.onPause()
     }
 
@@ -177,6 +202,7 @@ class HomeActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         if (!resumed) return
+        hideIdle()
         dialog?.dismiss()
         endMove()
         closeOverlay()
@@ -203,15 +229,128 @@ class HomeActivity : Activity() {
         try {
             pool.execute {
                 val list = Apps.load(app)
+                Inputs.load(app)
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
                     firstRunFavourites(list)
                     buildRows()
                     refreshOverlay()
+                    startUpApp()
                 }
             }
         } catch (_: Exception) {}
     }
+
+    // ------------------------------------------------------------------ start-up app
+
+    /** Once after the TV restarts, open the app chosen with "Open when TV starts". Any key cancels. */
+    private fun startUpApp() {
+        if (startChecked) return
+        startChecked = true
+        val up = SystemClock.elapsedRealtime()
+        val bootedAt = ((System.currentTimeMillis() - up) / 1000).toInt()
+        val boot = if (Build.VERSION.SDK_INT >= 24) Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, bootedAt) else bootedAt
+        val seen = Store.int("boot", -1)
+        Store.setInt("boot", boot)
+        val a = Apps.find(Store.str("startup")) ?: return
+        if (seen == boot || up > 5 * 60_000 || !resumed || !intent.hasCategory(Intent.CATEGORY_HOME)) return
+        toast("Opening ${a.label}… press any key to stay here")
+        val run = Runnable { startRun = null; if (resumed) Apps.launch(this, a) }
+        startRun = run
+        ui.postDelayed(run, 2500)
+    }
+
+    private fun cancelStart() {
+        startRun?.let { ui.removeCallbacks(it) }
+        startRun = null
+    }
+
+    // ------------------------------------------------------------------ idle clock and number keys
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        cancelStart()
+        armIdle()
+    }
+
+    private fun armIdle() {
+        ui.removeCallbacks(idleRun)
+        val min = IDLE[Store.int("idle", 2).coerceIn(0, IDLE.size - 1)]
+        if (min > 0 && resumed) ui.postDelayed(idleRun, min * 60_000L)
+    }
+
+    /** A dim clock on black that moves every minute, so a TV left on the home screen does not burn in. */
+    private fun showIdle() {
+        if (!resumed || idle != null) return
+        if (dialog?.isShowing == true || moving != null) { armIdle(); return }
+        val box = vbox().apply { setBackgroundColor(Color.BLACK); isClickable = true }
+        box.addView(label("", 64f, 0xFFB8B2C8.toInt(), true).lin(WRAP, WRAP))
+        box.addView(label("", 24f, 0xFF8E889E.toInt()).lin(WRAP, WRAP))
+        box.addView(label("", 24f, 0xFFB5751C.toInt()).lin(WRAP, WRAP, t = dp(6)))
+        idle = box
+        root.addView(box, FrameLayout.LayoutParams(MATCH, MATCH))
+        // tiles are raised, so the clock must be raised more to cover them
+        box.translationZ = dpf(40f)
+        updateIdle()
+    }
+
+    private fun updateIdle() {
+        val box = idle ?: return
+        (box.getChildAt(0) as TextView).text = "${enTime.text} ${enAmPm.text}".trim()
+        (box.getChildAt(1) as TextView).text = enDate.text
+        (box.getChildAt(2) as TextView).text = npDate.text
+        val spots = intArrayOf(Gravity.TOP or Gravity.START, Gravity.CENTER, Gravity.BOTTOM or Gravity.END,
+            Gravity.TOP or Gravity.END, Gravity.BOTTOM or Gravity.START)
+        box.gravity = spots[((System.currentTimeMillis() / 60_000) % spots.size).toInt()]
+        box.setPadding(dp(60), dp(40), dp(60), dp(40))
+    }
+
+    private fun hideIdle() {
+        idle?.let { root.removeView(it) }
+        idle = null
+    }
+
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        val down = e.action == KeyEvent.ACTION_DOWN
+        // the key that wakes the idle clock does nothing else
+        if (idle != null && down) {
+            onUserInteraction()
+            hideIdle()
+            swallow = true
+            return true
+        }
+        if (swallow) {
+            if (down && e.repeatCount == 0) swallow = false
+            else {
+                if (!down) swallow = false
+                return true
+            }
+        }
+        // number keys 1-9 open the favourites
+        val n = when (e.keyCode) {
+            in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> e.keyCode - KeyEvent.KEYCODE_1
+            in KeyEvent.KEYCODE_NUMPAD_1..KeyEvent.KEYCODE_NUMPAD_9 -> e.keyCode - KeyEvent.KEYCODE_NUMPAD_1
+            else -> -1
+        }
+        if (n >= 0 && overlay == null && moving == null) {
+            if (down && e.repeatCount == 0) {
+                onUserInteraction()
+                favourites().getOrNull(n)?.let { Apps.launch(this, it) }
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(e)
+    }
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (idle != null) {
+            if (e.action == MotionEvent.ACTION_UP) { hideIdle(); armIdle() }
+            return true
+        }
+        return super.dispatchTouchEvent(e)
+    }
+
+    private fun favourites(): List<App> = Store.list("fav").mapNotNull { Apps.find(it) }
 
     /** The very first time, put the first few TV apps in Favourites. */
     private fun firstRunFavourites(list: List<App>) {
@@ -229,7 +368,7 @@ class HomeActivity : Activity() {
         val small = if (narrow) 13f else 15f
         val bar = hbox().apply { clipChildren = false; clipToPadding = false; setPadding(dp(14), 0, 0, dp(4)) }
 
-        fun clock(time: TextView, part: TextView, date: TextView): LinearLayout {
+        fun clock(time: TextView, part: TextView, date: TextView, extra: TextView): LinearLayout {
             val box = vbox().apply {
                 background = rounded(C.GLASS, dpf(18f))
                 setPadding(dp(20), dp(8), dp(22), dp(10))
@@ -239,6 +378,8 @@ class HomeActivity : Activity() {
             line.addView(part.lin(WRAP, WRAP, l = dp(6), b = dp(if (narrow) 5 else 8)))
             box.addView(line)
             box.addView(date)
+            extra.oneLine().maxWidth = dp(if (narrow) 190 else 250)
+            box.addView(extra.lin(WRAP, WRAP))
             return box
         }
         enTime = label("", big, C.TEXT, true)
@@ -247,8 +388,10 @@ class HomeActivity : Activity() {
         npTime = label("", big, C.TEXT, true)
         npPart = label("", small + 2, C.ACCENT, true)
         npDate = label("", small + 2, C.SUB)
-        bar.addView(clock(enTime, enAmPm, enDate).lin(WRAP, WRAP, r = dp(14)))
-        bar.addView(clock(npTime, npPart, npDate).lin(WRAP, WRAP))
+        enFree = label("", small - 1, C.SUB)
+        npFest = label("", small, C.ACCENT)
+        bar.addView(clock(enTime, enAmPm, enDate, enFree).lin(WRAP, WRAP, r = dp(14)))
+        bar.addView(clock(npTime, npPart, npDate, npFest).lin(WRAP, WRAP))
         bar.addView(View(this).lin(0, 1, 1f))
 
         net = tvButton("●", size = small) {
@@ -284,6 +427,44 @@ class HomeActivity : Activity() {
         val bs = Bs.fromEpoch(day)
         npDate.text = if (bs == null) Bs.DAYS_NP[Bs.weekday(day)]
         else npDigits("${bs.y}") + " " + Bs.MONTHS_NP[bs.m - 1] + " " + npDigits("${bs.d}") + ", " + Bs.DAYS_NP[Bs.weekday(day)]
+        updateFestival(day)
+        updateIdle()
+    }
+
+    /** Today's festival, or how many days to the next one. Worked out once a day, off the main thread. */
+    private fun updateFestival(day: Long) {
+        val saved = Store.str("fest")
+        if (saved.startsWith("$day|")) {
+            npFest.text = saved.substringAfter('|')
+            return
+        }
+        if (festBusy) return
+        festBusy = true
+        Thread {
+            val text = try {
+                val next = Patro.upcoming(day, 1).firstOrNull()
+                val f = next?.fests?.let { l -> l.firstOrNull { it.holiday } ?: l.firstOrNull() }
+                when {
+                    next == null || f == null -> ""
+                    next.day == day -> "आज: ${f.np}"
+                    next.day == day + 1 -> "भोलि: ${f.np}"
+                    else -> "${npDigits("${next.day - day}")} दिनमा: ${f.np}"
+                }
+            } catch (_: Throwable) { "" }
+            Patro.reset() // the year table is not needed any more
+            ui.post {
+                Store.setStr("fest", "$day|$text")
+                festBusy = false
+                npFest.text = text
+            }
+        }.apply { priority = Thread.MIN_PRIORITY }.start()
+    }
+
+    private fun updateStorage() {
+        val free = try { StatFs(Environment.getDataDirectory().path).availableBytes } catch (_: Exception) { return }
+        val gb = free / 1e9
+        enFree.text = if (gb < 1) "Storage low: ${free / 1_000_000} MB free" else "%.1f GB free".format(Locale.US, gb)
+        enFree.setTextColor(if (gb < 1) C.RED else C.SUB)
     }
 
     private fun updateNet() {
@@ -335,17 +516,29 @@ class HomeActivity : Activity() {
         val w = tileW()
         val h = w * 9 / 16
         val hidden = Store.list("hidden").toSet()
-        val favs = Store.list("fav").mapNotNull { Apps.find(it) }
+        val favs = favourites()
         val favLine = addRow("★  Favourites", ROW_FAV, favs, w, h)
         val add = Tile(this, null, ROW_FAV, w, h, if (favs.isEmpty()) "Add favourites" else "Add / remove", "＋")
         add.setOnClickListener { openAll(true) }
         favLine.addView(add)
+
+        builtRecent = Store.list("recent")
+        val recent = builtRecent.filter { it !in hidden }.mapNotNull { Apps.find(it) }.take(8)
+        if (recent.isNotEmpty() && Store.bool("show_recent", true)) addRow("Recently used", ROW_RECENT, recent, w, h)
 
         val tv = Apps.list.filter { it.tv && it.pkg !in hidden }
         val other = Apps.list.filter { !it.tv && it.pkg !in hidden }
         if (tv.isNotEmpty()) addRow("TV apps", ROW_TV, tv, w, h)
         if (other.isNotEmpty() && (tv.isEmpty() || Store.bool("show_other", true)))
             addRow(if (tv.isEmpty()) "Apps" else "Phone apps", ROW_OTHER, other, w, h)
+        if (Inputs.list.isNotEmpty()) {
+            val line = addRow("TV inputs", ROW_INPUT, emptyList(), w, h)
+            for (inp in Inputs.list) {
+                val t = Tile(this, null, ROW_INPUT, w, h, inp.label, inp.glyph)
+                t.setOnClickListener { go(Intent(Intent.ACTION_VIEW, inp.uri)) }
+                line.addView(t)
+            }
+        }
         if (Apps.list.isEmpty()) rows.addView(label("Loading apps…", 16f, C.SUB).lin(l = dp(6), t = dp(10)))
 
         if (focusHome) {
@@ -466,13 +659,31 @@ class HomeActivity : Activity() {
         t.post { t.requestRectangleOnScreen(Rect(-dp(30), 0, t.width + dp(30), t.height), false) }
     }
 
+    private fun moveTo(pkg: String, at: Int) {
+        val order = favourites().map { it.pkg }.filter { it != pkg }.toMutableList()
+        order.add(at.coerceIn(0, order.size), pkg)
+        Store.setList("fav", order + Store.list("fav").filter { it !in order })
+        refresh()
+    }
+
     private fun menu(t: Tile) {
         val a = t.app ?: return
         if (t.moving) return
         val favs = Store.list("fav")
         val hidden = Store.list("hidden")
         val items = ArrayList<Pair<String, () -> Unit>>()
-        if (t.row == ROW_FAV) items.add(Pair("Move", { startMove(t) }))
+        if (t.row == ROW_FAV) {
+            val at = favourites().indexOfFirst { it.pkg == a.pkg }
+            if (t.isInTouchMode) {
+                // no arrows on a touch screen
+                if (at > 0) items.add(Pair("Move left", { moveTo(a.pkg, at - 1) }))
+                if (at < favourites().size - 1) items.add(Pair("Move right", { moveTo(a.pkg, at + 1) }))
+            } else items.add(Pair("Move", { startMove(t) }))
+            if (at > 0) items.add(Pair("Move to first", { moveTo(a.pkg, 0) }))
+        }
+        if (t.row == ROW_RECENT) items.add(Pair("Remove from Recently used", {
+            Store.setList("recent", Store.list("recent").filter { it != a.pkg }); refresh()
+        }))
         if (a.pkg in favs) items.add(Pair("Remove from Favourites", {
             favs.remove(a.pkg); Store.setList("fav", favs); refresh()
         }))
@@ -486,6 +697,10 @@ class HomeActivity : Activity() {
             hidden.add(a.pkg); favs.remove(a.pkg)
             Store.setList("hidden", hidden); Store.setList("fav", favs)
             refresh(); toast("Hidden. It is still in Apps (faded).")
+        }))
+        if (Store.str("startup") == a.pkg) items.add(Pair("Do not open when TV starts", { Store.setStr("startup", "") }))
+        else items.add(Pair("Open when TV starts", {
+            Store.setStr("startup", a.pkg); toast("${a.label} will open after the TV restarts")
         }))
         items.add(Pair("App info", { go(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + a.pkg))) }))
         items.add(Pair("Uninstall", { go(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + a.pkg))) }))
@@ -581,6 +796,7 @@ class HomeActivity : Activity() {
             var line: LinearLayout? = null
             var first: View? = null
             var want: View? = null
+            val letters = LinkedHashMap<String, Tile>()
             for ((i, a) in Apps.list.withIndex()) {
                 if (i % cols == 0) {
                     val l = hbox().apply { clipChildren = false; clipToPadding = false; setPadding(0, dp(12), 0, dp(12)) }
@@ -592,6 +808,23 @@ class HomeActivity : Activity() {
                 line?.addView(t)
                 if (first == null) first = t
                 if (a.pkg == focusPkg) want = t
+                val c = a.label.first().uppercaseChar()
+                val key = if (c.isLetter()) c.toString() else "#"
+                if (key !in letters) letters[key] = t
+            }
+            if (Apps.list.size > 15) {
+                // jump to a letter instead of scrolling
+                val strip = hbox().apply { clipChildren = false; clipToPadding = false }
+                for ((key, t) in letters) strip.addView(tvButton(key, size = 14f) {
+                    if (!t.requestFocus()) t.requestRectangleOnScreen(Rect(0, 0, t.width, t.height), false)
+                }.lin(WRAP, WRAP, r = dp(8)))
+                box.addView(HorizontalScrollView(this).apply {
+                    isHorizontalScrollBarEnabled = false
+                    clipChildren = false
+                    clipToPadding = false
+                    setPadding(dp(14), dp(4), dp(30), dp(6))
+                    addView(strip)
+                })
             }
             if (Apps.list.isEmpty()) grid.addView(label("Loading apps…", 16f, C.SUB))
             val sc = ScrollView(this).apply {
@@ -650,6 +883,18 @@ class HomeActivity : Activity() {
             buttons(listOf("Show", "Hide"), if (Store.bool("show_other", true)) 0 else 1, "po") {
                 Store.setBool("show_other", it == 0); buildRows(); openSettings("po$it")
             }
+            section("Recently used row")
+            buttons(listOf("Show", "Hide", "Clear list"), if (Store.bool("show_recent", true)) 0 else 1, "rc") {
+                if (it == 2) { Store.setList("recent", emptyList()); toast("Cleared") } else Store.setBool("show_recent", it == 0)
+                buildRows(); openSettings("rc$it")
+            }
+            section("Idle clock (a dim clock when nobody uses the remote)")
+            buttons(listOf("Off", "2 min", "5 min", "10 min"), Store.int("idle", 2), "id") {
+                Store.setInt("idle", it); armIdle(); openSettings("id$it")
+            }
+            val start = Apps.find(Store.str("startup"))
+            section("Open when TV starts: " + (start?.label ?: "nothing  (hold OK on an app to choose)"))
+            if (start != null) buttons(listOf("Turn off"), -1, "st") { Store.setStr("startup", ""); openSettings("id0") }
             section("Shortcuts")
             buttons(listOf("Choose favourites", "Make this the Home app", "TV settings", "Network"), -1, "sc") {
                 when (it) {
@@ -659,7 +904,7 @@ class HomeActivity : Activity() {
                     else -> go(Intent(Settings.ACTION_WIFI_SETTINGS), Intent(Settings.ACTION_SETTINGS))
                 }
             }
-            col.addView(label("Hidden apps: open Apps, hold OK on a faded app, choose Unhide.", 14f, C.SUB).lin(t = dp(14)))
+            col.addView(label("Number keys 1–9 on the remote open your first nine favourites.  Hidden apps: open Apps, hold OK on a faded app, choose Unhide.", 14f, C.SUB).lin(t = dp(14)))
 
             val sc = ScrollView(this).apply {
                 isVerticalScrollBarEnabled = false

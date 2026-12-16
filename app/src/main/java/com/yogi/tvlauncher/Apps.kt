@@ -8,6 +8,10 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.Drawable
+import android.media.tv.TvContract
+import android.media.tv.TvInputInfo
+import android.media.tv.TvInputManager
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -49,6 +53,7 @@ object Apps {
         val cat = if (a.tv) Intent.CATEGORY_LEANBACK_LAUNCHER else Intent.CATEGORY_LAUNCHER
         val i = Intent(Intent.ACTION_MAIN).addCategory(cat).setComponent(ComponentName(a.pkg, a.cls))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        Store.setList("recent", (listOf(a.pkg) + Store.list("recent").filter { it != a.pkg }).take(10))
         try {
             ctx.startActivity(i)
         } catch (_: Exception) {
@@ -56,6 +61,25 @@ object Apps {
                 ?: ctx.packageManager.getLaunchIntentForPackage(a.pkg)
             try { ctx.startActivity(alt!!.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { ctx.toast("Cannot open ${a.label}") }
         }
+    }
+}
+
+/** A TV's HDMI or AV socket. */
+class Input(val label: String, val glyph: String, val uri: Uri)
+
+object Inputs {
+    @Volatile var list: List<Input> = emptyList()
+        private set
+
+    /** Empty on boxes, sticks and phones. Call off the main thread. */
+    fun load(ctx: Context) {
+        list = try {
+            val m = ctx.getSystemService(Context.TV_INPUT_SERVICE) as? TvInputManager
+            m?.tvInputList.orEmpty().filter { it.isPassthroughInput && it.parentId == null }.map {
+                Input(it.loadLabel(ctx)?.toString() ?: "Input", if (it.type == TvInputInfo.TYPE_HDMI) "HDMI" else "AV",
+                    TvContract.buildChannelUriForPassthroughInput(it.id))
+            }.sortedBy { it.label }
+        } catch (_: Throwable) { emptyList() }
     }
 }
 

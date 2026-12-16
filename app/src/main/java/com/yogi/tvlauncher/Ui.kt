@@ -48,10 +48,13 @@ object Store {
     fun setList(k: String, v: List<String>) { setStr(k, v.joinToString("\n")) }
 }
 
-/** Used by Bs (copied from Yogi Patro): this launcher always shows Nepali digits and names. */
+/** Used by Bs, Astro and Patro (copied from Yogi Patro): always Nepali digits and names, for Kathmandu. */
 object Prefs {
     const val nepaliDigits = true
     const val nepaliText = true
+    const val lat = 27.7172
+    const val lon = 85.3240
+    fun weeklyHoliday(w: Int): Boolean = w == 6 || w == 0
 }
 
 private const val NP_DIGITS = "०१२३४५६७८९"
